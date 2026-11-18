@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("NMUVpn")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+b154c9c5a239b8f2eca85d53b5533bc80c510bc8")]
 [assembly: System.Reflection.AssemblyProductAttribute("NMUVpn")]
 [assembly: System.Reflection.AssemblyTitleAttribute("NMUVpn")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

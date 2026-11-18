@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Security;
 using System.Text;
@@ -11,7 +12,7 @@ public sealed class VpnConnectionService
     public const string ProfileName = "Mandela VPN";
     public const string ServerAddress = "vpn.nmmu.ac.za";
     private const string DialSemaphoreName = @"Local\NMUVpn_RasDial";
-    private static readonly TimeSpan ConnectionAttemptTimeout = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan ConnectionAttemptTimeout = TimeSpan.FromSeconds(4);
 
     private const string ConfigureProfileScript = """
         $ErrorActionPreference = 'Stop'
@@ -77,12 +78,15 @@ public sealed class VpnConnectionService
                 Marshal.WriteInt16(credentials, headerSize + maxUserNameLength * sizeof(char) + index * sizeof(char), character);
             }
 
-            var result = RasSetCredentialsW(IntPtr.Zero, ProfileName, credentials, false);
+            var phonebookPath = GetUserPhonebookPath();
+            var result = RasSetCredentialsW(phonebookPath, ProfileName, credentials, false);
             if (result != 0)
             {
                 throw new VpnOperationException(
                     $"Windows could not securely save the VPN sign-in (error {result}).");
             }
+
+            VerifySavedCredentials(phonebookPath, email);
         }
         finally
         {
@@ -96,7 +100,7 @@ public sealed class VpnConnectionService
         }
     }
 
-    public async Task<IReadOnlyList<string>> ConnectAsync(CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<string>> ConnectAsync(string email, CancellationToken cancellationToken = default)
     {
         using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutSource.CancelAfter(ConnectionAttemptTimeout);
@@ -117,26 +121,38 @@ public sealed class VpnConnectionService
             var disconnectedNames = new HashSet<string>(
                 await DisconnectOtherVpnConnectionsAsync(operationToken),
                 StringComparer.OrdinalIgnoreCase);
+            if (await IsConnectedAsync(operationToken))
+            {
+                var existingConnectionCleanup = await DisconnectOtherVpnConnectionsAsync(operationToken);
+                disconnectedNames.UnionWith(existingConnectionCleanup);
+                return disconnectedNames.ToArray();
+            }
+
+            VerifySavedCredentials(GetUserPhonebookPath(), email);
+            await RunRasDialAsync(operationToken, ProfileName, "/disconnect");
             dialStarted = true;
-            await RunRasDialAsync(operationToken, ProfileName);
+            try
+            {
+                await RunRasDialAsync(operationToken, ProfileName);
+            }
+            catch (VpnOperationException exception) when (IsPortAlreadyOpenError(exception.Message))
+            {
+                await RunRasDialAsync(operationToken, ProfileName, "/disconnect");
+                await RunRasDialAsync(operationToken, ProfileName);
+            }
+
             dialSucceeded = true;
 
             var disconnectedAfterConnect = await DisconnectOtherVpnConnectionsAsync(operationToken);
             disconnectedNames.UnionWith(disconnectedAfterConnect);
 
-            var statusDeadline = DateTime.UtcNow.AddSeconds(5);
-            do
+            if (!await IsConnectedAsync(operationToken))
             {
-                if (await IsConnectedAsync(operationToken))
-                {
-                    return disconnectedNames.ToArray();
-                }
+                throw new VpnOperationException(
+                    "Windows finished dialing, but the Mandela VPN profile is not connected.");
+            }
 
-                await Task.Delay(TimeSpan.FromMilliseconds(500), operationToken);
-            } while (DateTime.UtcNow < statusDeadline);
-
-            throw new VpnOperationException(
-                "Windows finished dialing, but the Mandela VPN profile is not connected.");
+            return disconnectedNames.ToArray();
         }
         catch (OperationCanceledException) when (operationToken.IsCancellationRequested)
         {
@@ -152,6 +168,20 @@ public sealed class VpnConnectionService
 
             throw new VpnOperationException(
                 $"Windows VPN connection did not complete within {ConnectionAttemptTimeout.TotalSeconds:0} seconds.");
+        }
+        catch (VpnOperationException exception) when (dialStarted && !dialSucceeded)
+        {
+            try
+            {
+                await StopDialAsync();
+            }
+            catch (VpnOperationException disconnectException)
+            {
+                throw new VpnOperationException(
+                    $"{exception.Message} Windows could not clear the VPN port: {disconnectException.Message}");
+            }
+
+            throw;
         }
         catch (VpnOperationException exception) when (dialSucceeded)
         {
@@ -296,15 +326,71 @@ public sealed class VpnConnectionService
 
     private static async Task StopDialAsync()
     {
-        using var timeoutSource = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var timeoutSource = new CancellationTokenSource(TimeSpan.FromSeconds(1));
         try
         {
             await RunRasDialAsync(timeoutSource.Token, ProfileName, "/disconnect");
         }
         catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested)
         {
-            throw new VpnOperationException("Windows did not stop the VPN attempt within 5 seconds.");
+            throw new VpnOperationException("Windows did not stop the VPN attempt within 1 second.");
         }
+    }
+
+    private static string GetUserPhonebookPath()
+    {
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "Microsoft",
+            "Network",
+            "Connections",
+            "Pbk",
+            "rasphone.pbk");
+    }
+
+    private static unsafe void VerifySavedCredentials(string phonebookPath, string email)
+    {
+        const int maxUserNameLength = 257;
+        const int maxPasswordLength = 257;
+        const int maxDomainLength = 16;
+        const int headerSize = sizeof(uint) * 2;
+        const int credentialMask = 0x1 | 0x2;
+        var bufferSize = headerSize + (maxUserNameLength + maxPasswordLength + maxDomainLength) * sizeof(char);
+        var credentials = Marshal.AllocHGlobal(bufferSize);
+
+        try
+        {
+            new Span<byte>((void*)credentials, bufferSize).Clear();
+            Marshal.WriteInt32(credentials, 0, bufferSize);
+            Marshal.WriteInt32(credentials, sizeof(uint), credentialMask);
+            var result = RasGetCredentialsW(phonebookPath, ProfileName, credentials);
+            if (result != 0)
+            {
+                throw new VpnOperationException(
+                    $"Windows could not verify the saved VPN sign-in (error {result}).");
+            }
+
+            var mask = Marshal.ReadInt32(credentials, sizeof(uint));
+            var savedEmail = Marshal.PtrToStringUni(IntPtr.Add(credentials, headerSize), maxUserNameLength)
+                ?.TrimEnd('\0');
+            if ((mask & credentialMask) != credentialMask
+                || !string.Equals(savedEmail, email, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new VpnOperationException(
+                    "Windows did not retain the student email and password for this VPN profile. Use Change student sign-in and save them again.");
+            }
+        }
+        finally
+        {
+            new Span<byte>((void*)credentials, bufferSize).Clear();
+            Marshal.FreeHGlobal(credentials);
+        }
+    }
+
+    private static bool IsPortAlreadyOpenError(string message)
+    {
+        return message.Contains("error 633", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("specified port is already open", StringComparison.OrdinalIgnoreCase);
     }
 
     private static ProcessStartInfo CreateProcessStartInfo(string fileName)
@@ -385,8 +471,14 @@ public sealed class VpnConnectionService
 
     [DllImport("rasapi32.dll", CharSet = CharSet.Unicode, EntryPoint = "RasSetCredentialsW")]
     private static extern uint RasSetCredentialsW(
-        IntPtr phonebook,
+        string phonebook,
         string entryName,
         IntPtr credentials,
         [MarshalAs(UnmanagedType.Bool)] bool clearCredentials);
+
+    [DllImport("rasapi32.dll", CharSet = CharSet.Unicode, EntryPoint = "RasGetCredentialsW")]
+    private static extern uint RasGetCredentialsW(
+        string phonebook,
+        string entryName,
+        IntPtr credentials);
 }

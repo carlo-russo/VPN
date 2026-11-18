@@ -302,9 +302,9 @@ public partial class MainWindow : Window
                 {
                     SetStatus(
                         attemptLabel,
-                        $"Disconnecting other active Windows VPNs, then connecting to {VpnConnectionService.ProfileName}. Windows will time out after 20 seconds.",
+                        $"Disconnecting other active Windows VPNs, then connecting to {VpnConnectionService.ProfileName}. Windows will time out after 4 seconds.",
                         StatusTone.Working);
-                    var disconnectedOtherVpns = await _vpnConnection.ConnectAsync(cancellationToken);
+                    var disconnectedOtherVpns = await _vpnConnection.ConnectAsync(_settings.Email, cancellationToken);
                     _isConnected = true;
                     _hasConnectedOnce = true;
                     SetStatus(
